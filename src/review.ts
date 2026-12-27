@@ -18,4 +18,9 @@ export const DEFAULT_REVIEW_DAILY_BUDGET_USD = 5.0;
 export const REVIEW_MAX_RESERVATION_USD = 0.6;
 
 export const REVIEW_DAILY_BUDGET_ENV = 'MISSION_HUB_REVIEW_DAILY_BUDGET_USD';
-export const REVIEW_MAX_RESERVATION_ENV 
+export const REVIEW_MAX_RESERVATION_ENV = 'MISSION_HUB_REVIEW_MAX_RESERVATION_USD';
+
+export const REVIEW_REPORT_USE = 'POST /api/v1/missions/:id/review-report';
+
+/** Arrondi au millionième (NUMERIC(12,6)). */
+export function round6(value: 
