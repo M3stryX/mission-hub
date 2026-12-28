@@ -263,6 +263,14 @@ export const REVIEW_SESSION_STATES = [
 ] as const;
 export const reviewAttemptStateSchema = z.enum(REVIEW_SESSION_STATES);
 
+export const reviewDaySchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((value) => {
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  });
+
 export const REVIEW_OUTCOMES = ['tech_error', 'timeout', 'superseded'] as const;
 export const REVIEW_OUTCOME_TO_STATE = {
   tech_error: 'TECH_ERROR',

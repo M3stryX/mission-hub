@@ -819,6 +819,12 @@ describe.skipIf(!databaseUrl)('review_report v3.5 contract', () => {
     expect(f).toHaveLength(1);
     expect(f[0].attemptId).toBe(m1.attemptId);
 
+    const promptSent = await request('GET', '/api/v1/review-sessions?state=PROMPT_SENT', 'reader-token');
+    expect(promptSent.status).toBe(200);
+    const badState = await request('GET', '/api/v1/review-sessions?state=BOGUS', 'reader-token');
+    expect(badState.status).toBe(400);
+    expect(badState.body).toEqual({ error: 'invalid_request' });
+
     const limited = await request('GET', '/api/v1/review-sessions?active=true&limit=1', 'reader-token');
     expect((limited.body.reviewSessions as Json[])).toHaveLength(1);
     expect(limited.body.hasMore).toBe(true);
@@ -1376,6 +1382,12 @@ describe.skipIf(!databaseUrl)('review_report v3.5 contract', () => {
 
     const bad = await request('GET', '/api/v1/review-budget?day=27-12-2026', 'reader-token');
     expect(bad.status).toBe(400);
+    expect(bad.body).toEqual({ error: 'invalid_request' });
+    for (const invalidDay of ['2026-02-31', '2026-13-01']) {
+      const invalid = await request('GET', `/api/v1/review-budget?day=${invalidDay}`, 'reader-token');
+      expect(invalid.status).toBe(400);
+      expect(invalid.body).toEqual({ error: 'invalid_request' });
+    }
     const futureDay = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
     const future = await request('GET', `/api/v1/review-budget?day=${futureDay}`, 'reader-token');
     expect(future.status).toBe(200);
