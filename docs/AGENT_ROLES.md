@@ -1,6 +1,6 @@
 # Agent Roles
 
-Runtime-neutral role definitions for autonomous agent workflows against Mission Hub. A role is a set of duties and prohibitions, not a credential — any runtime can play any role, and the credential's scopes decide what the role may actually write. The contract ([`docs/AGENT_USAGE.md`](AGENT_USAGE.md), contract revision v3.2) owns all semantics and the behaviour reference ([`docs/AUTONOMOUS_AGENTS.md`](AUTONOMOUS_AGENTS.md)) owns the policy; if this file disagrees with either, they win.
+Runtime-neutral role definitions for autonomous agent workflows against Mission Hub. A role is a set of duties and prohibitions, not a credential — any runtime can play any role, and the credential's scopes decide what the role may actually write. The contract ([`docs/AGENT_USAGE.md`](AGENT_USAGE.md), contract revision v3.5) owns all semantics and the behaviour reference ([`docs/AUTONOMOUS_AGENTS.md`](AUTONOMOUS_AGENTS.md)) owns the policy; if this file disagrees with either, they win.
 
 ## Mission Supervisor
 
@@ -36,15 +36,15 @@ One scoped unit of work, executed under a claim (or as a standalone run).
 - **Exit conditions** — the unit is done (summary + evidence recorded, claim released) or failed (claim released `failed`).
 - **Prohibitions** — never author the reviewer's summary; never release `completed` without evidence; never work outside the claimed unit.
 
-## Independent Reviewer (optional)
+## Independent Reviewer
 
-A separate run that validates the worker's output against observed evidence.
+A separate run that validates the worker's output against observed evidence. Contract v3.5 owns this role (`docs/AGENT_USAGE.md` §14).
 
-- **Purpose** — verify, not execute. Answer: does the evidence support the claim?
-- **Required tool surface** — `missions.get`, `runs.list`, `runs.listSummaries`, `runs.listEvidence`, `missions.events.list`, `runs.recordSummary` (type `reviewer_validated`).
-- **Lifecycle duties** — read the unit's claimed output and its evidence; re-check current state against runtime evidence, not the worker's self-report; write a `reviewer_validated` summary whose metadata points at the validated report (`validatesSummaryId`) or record the rejection.
-- **Exit conditions** — a `reviewer_validated` summary is recorded, or the rejection is recorded with evidence.
-- **Prohibitions** — never review work this run authored; never hold the claim on the mission under review; never treat an `agent_self_report` as validated truth.
+- **Purpose** — verify, not execute. Answer: does the evidence support the claim, for the current revision only?
+- **Required tool surface** — `missions.get`, `missions.list`, `runs.list`, `runs.listSummaries`, `runs.listEvidence`, `missions.events.list`, `reviews.getBudget`, `reviews.listSessions`, `missions.claim` (purpose `independent_review`, with `reviewBudget`), `missions.claim.renew`, `missions.reviewSession`, `missions.reviewOutcome`, `missions.reviewReport`, `reviews.get`.
+- **Lifecycle duties** — persist the OpenCode session (`SESSION_RECORDED`) **before** sending the prompt, mark `PROMPT_SENT` after; on any incident call `missions.reviewOutcome` with the real budget (zero-token budget for a pre-prompt failure) then release the claim (`failed` / `abandoned`); write the verdict exclusively through `missions.reviewReport` with a structured `scope`, at least one `proofs` entry, `approvedScope` for `APPROVED`, and the token `budget`; read back with `reviews.get` (`isCurrent`).
+- **Exit conditions** — a `review_report` summary is recorded for the claimed author run and its revision (or the attempt is closed as a technical incident).
+- **Prohibitions** — the author of the reviewed run can never be the reviewer (`self_review`); a report is never an authorization to correct anything (the mission stays `review`, no task is launched); `APPROVED` is a verdict bounded to `approvedScope` and valid only while current — a stale `APPROVED` is never presented as valid; never review a revision other than the current one; never hold the claim on the mission under review; never treat an `agent_self_report` as validated truth; never write `review_report` through the generic summary path.
 
 ## Mission Operations (state keeper)
 
@@ -62,7 +62,7 @@ The operational state keeper for Mission Hub. Separate from Supervisor / Worker 
 |------|-------------|--------------|-------|
 | Supervisor | `missions:read`, `runs:read`, `summaries:read`, `evidence:read` | `missions:write`, `runs:write`, `summaries:write`, `evidence:write` | `clients:admin`, `verify:admin`, `approvals:human` |
 | Worker | `missions:read`, `runs:read`, `summaries:read`, `evidence:read` | `missions:write`, `runs:write`, `summaries:write`, `evidence:write` | `clients:admin`, `verify:admin`, `approvals:human` |
-| Reviewer | `missions:read`, `runs:read`, `summaries:read`, `evidence:read` | `summaries:write` (review artifacts only) | `missions:write`, `runs:write`, `evidence:write`, `clients:admin`, `verify:admin`, `approvals:human` |
+| Reviewer | `missions:read`, `runs:read`, `summaries:read`, `evidence:read` | `runs:write` (review session/outcome on its own claim), `summaries:write` (review report only) | `missions:write`, `evidence:write`, `clients:admin`, `verify:admin`, `approvals:human` |
 | Mission Operations | `missions:read`, `runs:read`, `summaries:read`, `evidence:read` | `missions:write`, `summaries:write` (state reconciliation only) | `runs:write`, `evidence:write`, `clients:admin`, `verify:admin`, `approvals:human` |
 
 The Hub enforces scope-level authorization only; the write allowlist is operator configuration held by the agent's runtime. [DOCUMENTED — AGENT_USAGE.md §7; IMPLEMENTED — `src/auth/config.ts`]

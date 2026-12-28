@@ -248,7 +248,7 @@ describe.skipIf(!databaseUrl)('REST API v1 contracts', () => {
         await app.request(`http://localhost/api/v1/runs/${run.run.id}/summaries`, {
           method: 'POST',
           headers: auth,
-          body: JSON.stringify({ type: 'reviewer_validated', content: 'Validated.' }),
+          body: JSON.stringify({ type: 'agent_self_report', content: 'Validated.' }),
         })
       ).status,
     ).toBe(201);
@@ -392,6 +392,8 @@ describe.skipIf(!databaseUrl)('REST API v1 contracts', () => {
     const reviewRun = (await reviewRunResponse.json()) as {
       run: { id: number };
     };
+    // Contract v3.5: review_report and the legacy reviewer_validated are reserved
+    // to the dedicated review door; the generic summary path refuses them.
     const reviewSummaryResponse = await app.request(
       `http://localhost/api/v1/runs/${reviewRun.run.id}/summaries`,
       {
@@ -404,7 +406,7 @@ describe.skipIf(!databaseUrl)('REST API v1 contracts', () => {
         }),
       },
     );
-    expect(reviewSummaryResponse.status).toBe(201);
+    expect(reviewSummaryResponse.status).toBe(409);
 
     const invalidEvidence = await app.request(
       `http://localhost/api/v1/runs/${secondRun.run.id}/evidence`,

@@ -189,8 +189,8 @@ describe.skipIf(!databaseUrl)('Lifecycle gates (v3.2) contract', () => {
     await pool.end();
   });
 
-  it('publishes the v3.2 lifecycle surface in the contract inventory', () => {
-    expect(AGENT_USAGE_CONTRACT.version).toBe('v3.2');
+  it('publishes the v3.5 lifecycle surface in the contract inventory', () => {
+    expect(AGENT_USAGE_CONTRACT.version).toBe('v3.5');
     expect(CONTRACT_SCOPES).toContain('approvals:human');
     for (const purpose of newPurposes) {
       expect(CONTRACT_ENUMS.run_purpose).toContain(purpose);

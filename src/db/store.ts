@@ -5,6 +5,36 @@ import {
   tokenPrefix,
   type Scope,
 } from '../auth/config.js';
+import {
+  assertReviewClaimAllowed,
+  buildReviewSession,
+  closeAttemptForExpiredClaim,
+  decorateMissionReview,
+  getReviewBudget as getReviewBudgetQuery,
+  getReviewReport as getReviewReportQuery,
+  getReviewSessionByClaim,
+  getReviewSessionsByRunIds,
+  guardAndCloseAttemptOnRelease,
+  listReviewSessions as listReviewSessionsQuery,
+  MISSION_REVIEW_COLUMNS_SQL,
+  MISSION_REVIEW_JOIN_SQL,
+  openReviewAttempt,
+  recordReviewOutcome as recordReviewOutcomeTx,
+  recordReviewReport as recordReviewReportTx,
+  recordReviewSession as recordReviewSessionTx,
+  ReviewError,
+  RESERVED_SUMMARY_TYPES,
+  resolveRevisionUpdate,
+  reviewClaimEventExtra,
+  SummaryTypeReservedError,
+  type ListReviewSessionsOptions,
+  type ReviewAttemptRow,
+  type ReviewReport,
+} from './review-store.js';
+import type {
+  ReviewActualBudget,
+  ReviewReportBody,
+} from '../review.js';
 
 export interface MissionRow extends QueryResultRow {
   id: number;
@@ -77,6 +107,8 @@ export interface RunRow extends QueryResultRow {
   metadata_json: Record<string, unknown> | null;
   started_at: Date;
   finished_at: Date | null;
+  revision?: string | null;
+  reviewSession?: Record<string, unknown> | null;
 }
 
 export interface EventRow extends QueryResultRow {
@@ -380,6 +412,8 @@ export interface ClaimMissionInput {
   model?: string | null;
   purpose?: string | null;
   delegatedClients?: string[];
+  reviewBudget?: { reservedCostUsd: number } | null;
+  reviewSession?: unknown;
 }
 
 export interface ClaimResult {
@@ -387,6 +421,7 @@ export interface ClaimResult {
   run: RunRow;
   expiredPreviousClaimId: number | null;
   expiryDiagnosis: ClaimExpiryDiagnosis | null;
+  reviewSession?: Record<string, unknown>;
 }
 
 export const VERIFY_FIXTURE_TAG = 'mh-runtime-verify';
@@ -524,22 +559,26 @@ export class MissionHubStore {
     );
     const total = Number(countResult.rows[0]?.count ?? 0);
 
+    const limitParam = push(limit);
+    const offsetParam = push(offset);
     const result = await this.pool.query<MissionListItem>(
-      `SELECT id, title,
-              CASE WHEN body IS NULL THEN NULL
-                   ELSE left(body, ${push(MISSION_BODY_EXCERPT_CHARS)})
+      `SELECT m.id, m.title,
+              CASE WHEN m.body IS NULL THEN NULL
+                   ELSE left(m.body, ${push(MISSION_BODY_EXCERPT_CHARS)})
               END AS body_excerpt,
-              COALESCE(length(body), 0)::int AS body_length,
-              status, stage, priority, due_at, source, tags, recurrence,
-              parent_id, created_at, updated_at
-       FROM missions
+              COALESCE(length(m.body), 0)::int AS body_length,
+              m.status, m.stage, m.priority, m.due_at, m.source, m.tags, m.recurrence,
+              m.parent_id, m.created_at, m.updated_at
+              , ${MISSION_REVIEW_COLUMNS_SQL}
+       FROM missions m
+       ${MISSION_REVIEW_JOIN_SQL}
        ${where}
-       ORDER BY priority ASC, updated_at DESC
-       LIMIT ${push(limit)} OFFSET ${push(offset)}`,
+       ORDER BY m.priority ASC, m.updated_at DESC
+       LIMIT ${limitParam} OFFSET ${offsetParam}`,
       params,
     );
 
-    const missions = result.rows;
+    const missions = result.rows.map((row) => decorateMissionReview(row as never)) as MissionListItem[];
     const consumed = offset + missions.length;
 
     return {
@@ -553,19 +592,23 @@ export class MissionHubStore {
 
   async getMission(id: number): Promise<MissionRow | null> {
     const result = await this.pool.query<MissionRow>(
-      `SELECT id, title, body, status, stage, priority, due_at, source, tags, recurrence,
-              parent_id, created_at, updated_at
-       FROM missions WHERE id = $1`,
+      `SELECT m.id, m.title, m.body, m.status, m.stage, m.priority, m.due_at, m.source, m.tags,
+              m.recurrence, m.parent_id, m.created_at, m.updated_at
+              , ${MISSION_REVIEW_COLUMNS_SQL}
+       FROM missions m
+       ${MISSION_REVIEW_JOIN_SQL}
+       WHERE m.id = $1`,
       [id],
     );
-    return result.rows[0] ?? null;
+    const row = result.rows[0];
+    return row ? decorateMissionReview(row as never) : null;
   }
 
   async createMission(
     input: CreateMissionInput,
     actor: string,
   ): Promise<MissionRow> {
-    return this.transaction(async (client) => {
+    const created = await this.transaction(async (client) => {
       const result = await client.query<MissionRow>(
         `INSERT INTO missions(
           title, body, status, stage, priority, due_at, source, tags, recurrence, parent_id
@@ -594,6 +637,7 @@ export class MissionHubStore {
       );
       return mission;
     });
+    return (await this.getMission(created.id)) ?? created;
   }
 
   async updateMission(
@@ -601,7 +645,7 @@ export class MissionHubStore {
     input: UpdateMissionInput,
     actor: string,
   ): Promise<MissionRow | null> {
-    return this.transaction(async (client) => {
+    const updated = await this.transaction(async (client) => {
       const current = await client.query<MissionRow>(
         'SELECT * FROM missions WHERE id = $1 FOR UPDATE',
         [id],
@@ -656,6 +700,7 @@ export class MissionHubStore {
       );
       return mission;
     });
+    return updated ? this.getMission(updated.id) : null;
   }
 
   async listRunsForMission(
@@ -673,7 +718,8 @@ export class MissionHubStore {
           'SELECT * FROM execution_runs WHERE mission_id = $1 ORDER BY started_at DESC, id DESC',
           [missionId],
         );
-    return result.rows;
+    const sessions = await getReviewSessionsByRunIds(this.pool, result.rows.map((r) => r.id));
+    return result.rows.map((row) => ({ ...row, reviewSession: sessions.get(row.id) ?? null }));
   }
 
   async createRun(
@@ -762,6 +808,7 @@ export class MissionHubStore {
     status: string,
     reviewState: string | undefined,
     clientId: string,
+    revision?: string | null,
   ): Promise<RunRow | null> {
     return this.transaction(async (client) => {
       const current = await client.query<RunRow>(
@@ -774,17 +821,19 @@ export class MissionHubStore {
       }
       await assertRunMutationAllowed(client, before, clientId);
 
+      const rev = resolveRevisionUpdate(runId, before.revision ?? null, revision);
       const result = await client.query<RunRow>(
         `UPDATE execution_runs
          SET status = $2::run_status,
              review_state = COALESCE($3::review_state, review_state),
+             revision = CASE WHEN $4::boolean THEN $5::text ELSE revision END,
              finished_at = CASE
                WHEN $2::run_status IN ('COMPLETED','FAILED') THEN COALESCE(finished_at, now())
                ELSE finished_at
              END
          WHERE id = $1
          RETURNING *`,
-        [runId, status, reviewState ?? null],
+        [runId, status, reviewState ?? null, rev.apply, rev.value],
       );
 
       const run = result.rows[0];
@@ -797,9 +846,16 @@ export class MissionHubStore {
           clientId,
           before.status,
           run.status,
-          JSON.stringify({ reviewState: run.review_state }),
+          JSON.stringify({ reviewState: run.review_state, revision: run.revision ?? null, ...(rev.revised ? { revisionRecorded: true } : {}) }),
         ],
       );
+      if (rev.revised) {
+        await client.query(
+          `INSERT INTO execution_events(run_id, actor, client_id, kind, payload_json)
+           VALUES ($1,$2,$2,'run.revision_recorded',$3::jsonb)`,
+          [runId, clientId, JSON.stringify({ revision: run.revision ?? null })],
+        );
+      }
       return run;
     });
   }
@@ -819,6 +875,9 @@ export class MissionHubStore {
     principal: string,
     metadata: Record<string, unknown> | null = null,
   ): Promise<SummaryRow> {
+    if ((RESERVED_SUMMARY_TYPES as readonly string[]).includes(type)) {
+      throw new SummaryTypeReservedError(type);
+    }
     return this.transaction(async (client) => {
       const current = await client.query<RunRow>(
         'SELECT * FROM execution_runs WHERE id = $1 FOR UPDATE',
@@ -1297,7 +1356,7 @@ export class MissionHubStore {
     return result.rows;
   }
 
-  async getActiveClaim(missionId: number): Promise<ClaimRow | null> {
+  async getActiveClaim(missionId: number): Promise<(ClaimRow & { reviewSession?: Record<string, unknown> | null }) | null> {
     const result = await this.pool.query<ClaimRow>(
       `SELECT * FROM mission_claims
        WHERE mission_id = $1
@@ -1307,7 +1366,10 @@ export class MissionHubStore {
        LIMIT 1`,
       [missionId],
     );
-    return result.rows[0] ?? null;
+    const claim = result.rows[0];
+    if (!claim) return null;
+    const reviewSession = await getReviewSessionByClaim(this.pool, claim.id);
+    return reviewSession ? { ...claim, reviewSession } : claim;
   }
 
   /**
@@ -1323,13 +1385,27 @@ export class MissionHubStore {
       MAX_CLAIM_LEASE_SECONDS,
     );
 
-    return this.transaction(async (client) => {
+    try {
+      return await this.transaction(async (client) => {
       const mission = await client.query<MissionRow>(
         'SELECT * FROM missions WHERE id = $1 FOR UPDATE',
         [input.missionId],
       );
       if (!mission.rows[0]) {
         return null;
+      }
+
+      const isReviewRequest = (input.purpose ?? null) === 'independent_review';
+      let reviewGuard: { authorRunId: number; revisionKey: string } | null = null;
+      if (isReviewRequest) {
+        if (!input.reviewBudget) {
+          throw new ReviewError(400, 'invalid_request');
+        }
+        reviewGuard = await assertReviewClaimAllowed(
+          client,
+          mission.rows[0],
+          input.reviewBudget,
+        );
       }
 
       const open = await client.query<ClaimRow>(
@@ -1429,6 +1505,7 @@ export class MissionHubStore {
            WHERE id = $1`,
           [existing.id],
         );
+        await closeAttemptForExpiredClaim(client, existing.id, clientId);
         await client.query(
           `INSERT INTO mission_events(mission_id, actor, kind, payload)
            VALUES ($1, $2, 'claim.expired', $3::jsonb)`,
@@ -1477,25 +1554,35 @@ export class MissionHubStore {
         ],
       );
 
-      const runResult = await client.query<RunRow>(
-        `INSERT INTO execution_runs(
-          mission_id, session_id, client_id, runtime, agent, external_run_id,
-          correlation_id, provider, model, purpose, status
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::run_purpose,'RUNNING'::run_status)
-        RETURNING *`,
-        [
-          input.missionId,
-          session.rows[0].id,
-          clientId,
-          input.runtime,
-          input.agent,
-          input.externalRunId,
-          input.correlationId ?? null,
-          input.provider ?? null,
-          input.model ?? null,
-          input.purpose ?? null,
-        ],
-      );
+      let runResult;
+      try {
+        runResult = await client.query<RunRow>(
+          `INSERT INTO execution_runs(
+            mission_id, session_id, client_id, runtime, agent, external_run_id,
+            correlation_id, provider, model, purpose, status
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::run_purpose,'RUNNING'::run_status)
+          RETURNING *`,
+          [
+            input.missionId,
+            session.rows[0].id,
+            clientId,
+            input.runtime,
+            input.agent,
+            input.externalRunId,
+            input.correlationId ?? null,
+            input.provider ?? null,
+            input.model ?? null,
+            input.purpose ?? null,
+          ],
+        );
+      } catch (error) {
+        // Contrat v3.5 §10.1 : run_exists est mappé aussi au claim (le rollback
+        // annule session, run, claim, tentative et réservation).
+        if (isExternalRunIdConflict(error)) {
+          throw new RunExistsError(null, input.externalRunId);
+        }
+        throw error;
+      }
       const run = runResult.rows[0];
       await client.query(
         `INSERT INTO execution_events(run_id, actor, client_id, kind, status_to, payload_json)
@@ -1534,6 +1621,18 @@ export class MissionHubStore {
           [claim.id, delegatedClients],
         );
       }
+      let reviewAttempt: ReviewAttemptRow | null = null;
+      if (isReviewRequest && reviewGuard) {
+        reviewAttempt = await openReviewAttempt(client, {
+          missionId: input.missionId,
+          claimId: claim.id,
+          runId: run.id,
+          clientId,
+          authorRunId: reviewGuard.authorRunId,
+          revisionKey: reviewGuard.revisionKey,
+          reservedCostUsd: input.reviewBudget!.reservedCostUsd,
+        });
+      }
       await client.query(
         `INSERT INTO mission_events(mission_id, actor, kind, payload)
          VALUES ($1, $2, 'claim.acquired', $3::jsonb)`,
@@ -1550,6 +1649,7 @@ export class MissionHubStore {
             expiredPreviousClaimId,
             expiryDiagnosis,
             delegatedClients,
+            ...(reviewAttempt ? reviewClaimEventExtra(reviewAttempt) : {}),
           }),
         ],
       );
@@ -1563,8 +1663,26 @@ export class MissionHubStore {
         ],
       );
 
-      return { claim, run, expiredPreviousClaimId, expiryDiagnosis };
-    });
+      return {
+        claim,
+        run,
+        expiredPreviousClaimId,
+        expiryDiagnosis,
+        ...(reviewAttempt ? { reviewSession: buildReviewSession(reviewAttempt) } : {}),
+      };
+      });
+    } catch (error) {
+      if (error instanceof RunExistsError && error.runId === null) {
+        const existing = await this.pool.query<{ id: number }>(
+          `SELECT id FROM execution_runs
+            WHERE client_id = $1 AND runtime = $2 AND external_run_id = $3
+            ORDER BY id LIMIT 1`,
+          [clientId, input.runtime, input.externalRunId],
+        );
+        throw new RunExistsError(existing.rows[0]?.id ?? null, input.externalRunId);
+      }
+      throw error;
+    }
   }
 
   async renewClaim(
@@ -1668,6 +1786,8 @@ export class MissionHubStore {
       if (!run) {
         throw new Error('claim_run_missing');
       }
+
+      await guardAndCloseAttemptOnRelease(client, claim, run, clientId, reason);
 
       if (reason === 'completed') {
         const summaryCount = await client.query<{ count: string }>(
@@ -1779,6 +1899,53 @@ export class MissionHubStore {
       );
       return next;
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Contrat v3.5 — revue indépendante (délégation à review-store)
+  // -------------------------------------------------------------------------
+
+  async getReviewBudget(day?: string): Promise<Record<string, unknown>> {
+    return getReviewBudgetQuery(this.pool, day);
+  }
+
+  async recordReviewSession(
+    missionId: number,
+    body: { session: string; state: 'SESSION_RECORDED' | 'PROMPT_SENT'; promptSha256: string },
+    clientId: string,
+  ): Promise<Record<string, unknown>> {
+    return recordReviewSessionTx(this.pool, missionId, body, clientId);
+  }
+
+  async listReviewSessions(
+    options: ListReviewSessionsOptions,
+  ): Promise<{ reviewSessions: Record<string, unknown>[]; hasMore: boolean }> {
+    return listReviewSessionsQuery(this.pool, options);
+  }
+
+  async recordReviewOutcome(
+    claimId: number,
+    body: {
+      outcome: 'tech_error' | 'timeout' | 'superseded';
+      code: string;
+      detail?: string;
+      budget?: ReviewActualBudget;
+    },
+    clientId: string,
+  ): Promise<Record<string, unknown>> {
+    return recordReviewOutcomeTx(this.pool, claimId, body, clientId);
+  }
+
+  async recordReviewReport(
+    missionId: number,
+    body: ReviewReportBody,
+    clientId: string,
+  ): Promise<{ reviewReport: ReviewReport }> {
+    return recordReviewReportTx(this.pool, missionId, body, clientId);
+  }
+
+  async getReviewReport(reportId: number): Promise<{ reviewReport: ReviewReport } | null> {
+    return getReviewReportQuery(this.pool, reportId);
   }
 
   /**
