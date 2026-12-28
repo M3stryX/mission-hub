@@ -302,4 +302,57 @@ describe.skipIf(!databaseUrl)('MCP v1 agent contract', () => {
     await client.close();
     await otherClient.close();
   });
+
+  it('reviews.getBudget and reviews.listSessions validate inputs', async () => {
+    const client = new Client(
+      { name: 'mission-hub-review-validation-test', version: '1.0.0' },
+      { versionNegotiation: { mode: 'auto' } },
+    );
+    const transport = new StreamableHTTPClientTransport(
+      new URL('http://localhost/mcp'),
+      {
+        requestInit: { headers: { Authorization: 'Bearer mcp-token' } },
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const headers = new Headers(request.headers);
+          headers.set('host', 'localhost');
+          return app.fetch(new Request(request, { headers }));
+        },
+      },
+    );
+    await client.connect(transport);
+
+    const parseError = (result: { content?: unknown }) => {
+      const entry = (result.content as Array<{ type: string; text: string }> | undefined)?.[0];
+      return JSON.parse(entry!.text) as { error: string };
+    };
+
+    const badDay = await client.callTool({
+      name: 'reviews.getBudget',
+      arguments: { day: '2026-02-31' },
+    });
+    expect(badDay.isError).toBe(true);
+    expect(parseError(badDay)).toEqual({ error: 'invalid_request' });
+
+    const validDay = await client.callTool({
+      name: 'reviews.getBudget',
+      arguments: { day: new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10) },
+    });
+    expect(validDay.isError).not.toBe(true);
+
+    const badState = await client.callTool({
+      name: 'reviews.listSessions',
+      arguments: { state: 'BOGUS' },
+    });
+    expect(badState.isError).toBe(true);
+    expect(parseError(badState)).toEqual({ error: 'invalid_request' });
+
+    const validState = await client.callTool({
+      name: 'reviews.listSessions',
+      arguments: { state: 'PROMPT_SENT' },
+    });
+    expect(validState.isError).not.toBe(true);
+
+    await client.close();
+  });
 });

@@ -42,8 +42,10 @@ import {
 } from './db/store.js';
 import { buildMcpServer } from './mcp/server.js';
 import {
+  reviewAttemptStateSchema,
   reviewBudgetConfig,
   reviewBudgetReservationSchema,
+  reviewDaySchema,
   reviewOutcomeBodySchema,
   reviewReportBodySchema,
   reviewSessionBodySchema,
@@ -1357,7 +1359,7 @@ export function createApp(
     const auth = await principalOr(c.req.header('authorization'), ['runs:read']);
     if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
     const dayRaw = c.req.query('day');
-    if (dayRaw !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(dayRaw)) {
+    if (dayRaw !== undefined && !reviewDaySchema.safeParse(dayRaw).success) {
       return c.json({ error: 'invalid_request' }, 400);
     }
     return c.json(await store.getReviewBudget(dayRaw));
@@ -1386,12 +1388,19 @@ export function createApp(
       if (!Number.isInteger(n) || n < 0) return c.json({ error: 'invalid_request' }, 400);
       offset = n;
     }
+    const stateRaw = c.req.query('state');
+    let state: string | undefined;
+    if (stateRaw !== undefined && stateRaw !== '') {
+      const parsedState = reviewAttemptStateSchema.safeParse(stateRaw);
+      if (!parsedState.success) return c.json({ error: 'invalid_request' }, 400);
+      state = parsedState.data;
+    }
     return c.json(
       await store.listReviewSessions({
         pendingRelease: pendingRaw === 'true',
         active: activeRaw === undefined ? undefined : activeRaw === 'true',
         missionId,
-        state: c.req.query('state') || undefined,
+        state,
         limit,
         offset,
       }),
