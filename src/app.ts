@@ -41,6 +41,20 @@ import {
   type MissionHubStore,
 } from './db/store.js';
 import { buildMcpServer } from './mcp/server.js';
+import {
+  reviewBudgetConfig,
+  reviewBudgetReservationSchema,
+  reviewOutcomeBodySchema,
+  reviewReportBodySchema,
+  reviewSessionBodySchema,
+  type ReviewReportBody,
+} from './review.js';
+import {
+  isReviewError,
+  reviewErrorBody,
+  RevisionImmutableError,
+  SummaryTypeReservedError,
+} from './db/review-store.js';
 
 const missionStatus = z.enum([
   'backlog',
@@ -135,6 +149,7 @@ const claimMissionSchema = z.object({
   model: z.string().nullable().optional(),
   purpose: runPurpose.nullable().optional(),
   delegatedClients: z.array(z.string().min(1)).max(10).optional(),
+  reviewBudget: reviewBudgetReservationSchema.nullable().optional(),
 });
 
 const renewClaimSchema = z.object({
@@ -155,6 +170,11 @@ const updateRunStatusSchema = z.object({
   reviewState: z
     .enum(['NONE', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED'])
     .optional(),
+  revision: z
+    .string()
+    .regex(/^(?:[0-9a-f]{40}|(?:sha256:)?[0-9a-f]{64})$/)
+    .nullable()
+    .optional(),
 });
 
 const summaryType = z.enum([
@@ -165,6 +185,7 @@ const summaryType = z.enum([
   'plan_summary',
   'plan_approval',
   'jev_decision',
+  'review_report',
 ]);
 
 const summaryMetadataSchema = z
@@ -417,6 +438,9 @@ export function createApp(
   store: MissionHubStore,
   options: CreateAppOptions = {},
 ) {
+  // Contrat v3.5 §7.1 : les bornes budgétaires sont lues au démarrage ; une
+  // valeur non numérique ou non positive empêche le serveur de démarrer.
+  reviewBudgetConfig();
   const authOptions = options;
   const allowDestructiveVerify =
     options.allowDestructiveVerify ??
@@ -826,15 +850,33 @@ export function createApp(
     if (!missionId) return c.json({ error: 'invalid_id' }, 400);
     const parsed = claimMissionSchema.safeParse(await c.req.json());
     if (!parsed.success) return c.json({ error: 'invalid_request' }, 400);
+    const isReviewClaim = parsed.data.purpose === 'independent_review';
+    const budgetInput = parsed.data.reviewBudget ?? null;
+    if (isReviewClaim) {
+      if (!budgetInput) return c.json({ error: 'invalid_request' }, 400);
+      const maxReservation = reviewBudgetConfig().maxReservationUsd;
+      if (budgetInput.reservedCostUsd > maxReservation) {
+        return c.json({ error: 'invalid_request' }, 400);
+      }
+    } else if (budgetInput) {
+      return c.json({ error: 'invalid_request' }, 400);
+    }
     try {
       const result = await store.claimMission(
-        { missionId, ...parsed.data },
+        {
+          missionId,
+          ...parsed.data,
+          reviewBudget: isReviewClaim ? budgetInput : null,
+        },
         principal.clientId,
       );
       return result
         ? c.json(result, 201)
         : c.json({ error: 'not_found' }, 404);
     } catch (error) {
+      if (isReviewError(error)) {
+        return c.json(reviewErrorBody(error), error.status as 400);
+      }
       if (error instanceof ClaimConflictError) {
         return c.json(
           {
@@ -842,6 +884,16 @@ export function createApp(
             message: formatClaimConflictError(error),
             missionId: error.missionId,
             claimId: error.claimId,
+          },
+          409,
+        );
+      }
+      if (error instanceof RunExistsError) {
+        return c.json(
+          {
+            error: 'run_exists',
+            externalRunId: error.externalRunId,
+            runId: error.runId,
           },
           409,
         );
@@ -937,6 +989,9 @@ export function createApp(
           },
           409,
         );
+      }
+      if (isReviewError(error)) {
+        return c.json(reviewErrorBody(error), error.status as 400);
       }
       throw error;
     }
@@ -1103,9 +1158,16 @@ export function createApp(
         parsed.data.status,
         parsed.data.reviewState,
         principal.clientId,
+        parsed.data.revision,
       );
       return run ? c.json({ run }) : c.json({ error: 'not_found' }, 404);
     } catch (error) {
+      if (error instanceof RevisionImmutableError) {
+        return c.json(
+          { error: 'revision_immutable', runId: error.runId, currentRevision: error.revision },
+          409,
+        );
+      }
       if (error instanceof ClaimFencedError) {
         return c.json(
           {
@@ -1179,6 +1241,9 @@ export function createApp(
       );
       return c.json({ summary }, 201);
     } catch (error) {
+      if (error instanceof SummaryTypeReservedError) {
+        return c.json({ error: 'summary_type_reserved', type: error.type, use: error.use }, 409);
+      }
       if (error instanceof ClaimFencedError) {
         return c.json(
           {
@@ -1282,6 +1347,118 @@ export function createApp(
     const runId = parseId(c.req.param('id'));
     if (!runId) return c.json({ error: 'invalid_id' }, 400);
     return c.json({ evidence: await store.listEvidence(runId) });
+  });
+
+  // -------------------------------------------------------------------------
+  // Contrat v3.5 — revue indépendante
+  // -------------------------------------------------------------------------
+
+  app.get('/api/v1/review-budget', async (c) => {
+    const auth = await principalOr(c.req.header('authorization'), ['runs:read']);
+    if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
+    const dayRaw = c.req.query('day');
+    if (dayRaw !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(dayRaw)) {
+      return c.json({ error: 'invalid_request' }, 400);
+    }
+    return c.json(await store.getReviewBudget(dayRaw));
+  });
+
+  app.get('/api/v1/review-sessions', async (c) => {
+    const auth = await principalOr(c.req.header('authorization'), ['runs:read']);
+    if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
+    const pendingRaw = c.req.query('pendingRelease');
+    const activeRaw = c.req.query('active');
+    let missionId: number | undefined;
+    if (c.req.query('missionId') !== undefined) {
+      const parsedMission = parseId(c.req.query('missionId')!);
+      if (!parsedMission) return c.json({ error: 'invalid_request' }, 400);
+      missionId = parsedMission;
+    }
+    let limit: number | undefined;
+    if (c.req.query('limit') !== undefined) {
+      const n = Number(c.req.query('limit'));
+      if (!Number.isInteger(n) || n < 1 || n > 200) return c.json({ error: 'invalid_request' }, 400);
+      limit = n;
+    }
+    let offset: number | undefined;
+    if (c.req.query('offset') !== undefined) {
+      const n = Number(c.req.query('offset'));
+      if (!Number.isInteger(n) || n < 0) return c.json({ error: 'invalid_request' }, 400);
+      offset = n;
+    }
+    return c.json(
+      await store.listReviewSessions({
+        pendingRelease: pendingRaw === 'true',
+        active: activeRaw === undefined ? undefined : activeRaw === 'true',
+        missionId,
+        state: c.req.query('state') || undefined,
+        limit,
+        offset,
+      }),
+    );
+  });
+
+  app.post('/api/v1/missions/:id/review-session', async (c) => {
+    const auth = await principalOr(c.req.header('authorization'), ['runs:write']);
+    if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
+    const missionId = parseId(c.req.param('id'));
+    if (!missionId) return c.json({ error: 'invalid_id' }, 400);
+    const parsed = reviewSessionBodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request' }, 400);
+    try {
+      const reviewSession = await store.recordReviewSession(missionId, parsed.data, auth.principal.clientId);
+      return c.json({ reviewSession });
+    } catch (error) {
+      if (isReviewError(error)) return c.json(reviewErrorBody(error), error.status as 400);
+      throw error;
+    }
+  });
+
+  app.post('/api/v1/claims/:claimId/review-outcome', async (c) => {
+    const auth = await principalOr(c.req.header('authorization'), ['runs:write']);
+    if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
+    const claimId = parseId(c.req.param('claimId'));
+    if (!claimId) return c.json({ error: 'invalid_id' }, 400);
+    const parsed = reviewOutcomeBodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request' }, 400);
+    try {
+      const reviewSession = await store.recordReviewOutcome(claimId, parsed.data, auth.principal.clientId);
+      return c.json({ reviewSession });
+    } catch (error) {
+      if (isReviewError(error)) return c.json(reviewErrorBody(error), error.status as 400);
+      throw error;
+    }
+  });
+
+  app.post('/api/v1/missions/:id/review-report', async (c) => {
+    const auth = await principalOr(c.req.header('authorization'), ['summaries:write']);
+    if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
+    const missionId = parseId(c.req.param('id'));
+    if (!missionId) return c.json({ error: 'invalid_id' }, 400);
+    const parsed = reviewReportBodySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'invalid_request' }, 400);
+    try {
+      return c.json(
+        await store.recordReviewReport(
+          missionId,
+          parsed.data as unknown as ReviewReportBody,
+          auth.principal.clientId,
+        ),
+        201,
+      );
+    } catch (error) {
+      if (isReviewError(error)) return c.json(reviewErrorBody(error), error.status as 400);
+      throw error;
+    }
+  });
+
+  app.get('/api/v1/review-reports/:id', async (c) => {
+    const auth = await principalOr(c.req.header('authorization'), ['summaries:read']);
+    if (!auth.ok) return c.json(auth.failure.body, auth.failure.status);
+    const reportId = parseId(c.req.param('id'));
+    if (!reportId) return c.json({ error: 'invalid_id' }, 400);
+    const result = await store.getReviewReport(reportId);
+    return result ? c.json(result) : c.json({ error: 'not_found', reportId }, 404);
   });
 
   app.all('/mcp', async (c) => {
