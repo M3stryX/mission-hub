@@ -21,6 +21,22 @@ import {
   SelfApprovalError,
   type MissionHubStore,
 } from '../db/store.js';
+import {
+  isReviewError,
+  RevisionImmutableError,
+  SummaryTypeReservedError,
+  type ReviewError,
+} from '../db/review-store.js';
+import {
+  reviewAttemptStateSchema,
+  reviewBudgetConfig,
+  reviewBudgetReservationSchema,
+  reviewDaySchema,
+  reviewOutcomeBodySchema,
+  reviewReportBodySchema,
+  reviewSessionBodySchema,
+  type ReviewReportBody,
+} from '../review.js';
 
 function toolResult(value: unknown) {
   return {
@@ -60,6 +76,10 @@ function requireScopes(
   return hasScopes(principal, required);
 }
 
+function reviewFailure(error: ReviewError) {
+  return toolError(error.code, error.payload);
+}
+
 const runPurposeSchema = z.enum([
   'research',
   'implementation',
@@ -83,6 +103,7 @@ const summaryTypeSchema = z.enum([
   'plan_summary',
   'plan_approval',
   'jev_decision',
+  'review_report',
 ]);
 
 const missionStageSchema = z.enum([
@@ -417,23 +438,46 @@ export function buildMcpServer(
         model: z.string().nullable().optional(),
         purpose: runPurposeSchema.nullable().optional(),
         delegatedClients: z.array(z.string().min(1)).max(10).optional(),
+        reviewBudget: reviewBudgetReservationSchema.nullable().optional(),
       }),
     },
     async (input) => {
       if (!requireScopes(principal, ['runs:write'])) {
         return forbidden(['runs:write']);
       }
+      const isReviewClaim = input.purpose === 'independent_review';
+      const budgetInput = input.reviewBudget ?? null;
+      if (isReviewClaim) {
+        if (!budgetInput) return toolError('invalid_request');
+        if (budgetInput.reservedCostUsd > reviewBudgetConfig().maxReservationUsd) {
+          return toolError('invalid_request');
+        }
+      } else if (budgetInput) {
+        return toolError('invalid_request');
+      }
       try {
-        const result = await store.claimMission(input, principal.clientId);
+        const result = await store.claimMission(
+          { ...input, reviewBudget: isReviewClaim ? budgetInput : null },
+          principal.clientId,
+        );
         return result
           ? toolResult(result)
           : toolError('not_found', { missionId: input.missionId });
       } catch (error) {
+        if (isReviewError(error)) {
+          return reviewFailure(error);
+        }
         if (error instanceof ClaimConflictError) {
           return toolError('claim_conflict', {
             message: formatClaimConflictError(error),
             missionId: error.missionId,
             claimId: error.claimId,
+          });
+        }
+        if (error instanceof RunExistsError) {
+          return toolError('run_exists', {
+            externalRunId: error.externalRunId,
+            runId: error.runId,
           });
         }
         throw error;
@@ -531,6 +575,9 @@ export function buildMcpServer(
             reason: error.reason,
           });
         }
+        if (isReviewError(error)) {
+          return reviewFailure(error);
+        }
         throw error;
       }
     },
@@ -595,9 +642,14 @@ export function buildMcpServer(
         reviewState: z
           .enum(['NONE', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED'])
           .optional(),
+        revision: z
+          .string()
+          .regex(/^(?:[0-9a-f]{40}|(?:sha256:)?[0-9a-f]{64})$/)
+          .nullable()
+          .optional(),
       }),
     },
-    async ({ runId, status, reviewState }) => {
+    async ({ runId, status, reviewState, revision }) => {
       if (!requireScopes(principal, ['runs:write'])) {
         return forbidden(['runs:write']);
       }
@@ -608,9 +660,16 @@ export function buildMcpServer(
             status,
             reviewState,
             principal.clientId,
+            revision,
           ),
         );
       } catch (error) {
+        if (error instanceof RevisionImmutableError) {
+          return toolError('revision_immutable', {
+            runId: error.runId,
+            currentRevision: error.revision,
+          });
+        }
         if (error instanceof ClaimFencedError) {
           return toolError('claim_fenced', {
             missionId: error.missionId,
@@ -693,6 +752,9 @@ export function buildMcpServer(
           ),
         );
       } catch (error) {
+        if (error instanceof SummaryTypeReservedError) {
+          return toolError('summary_type_reserved', { type: error.type, use: error.use });
+        }
         if (error instanceof ClaimFencedError) {
           return toolError('claim_fenced', {
             missionId: error.missionId,
@@ -914,6 +976,152 @@ export function buildMcpServer(
       }
       const client = await store.revokeClient(clientId);
       return client ? toolResult(client) : toolError('not_found', { clientId });
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // Contrat v3.5 — revue indépendante
+  // -------------------------------------------------------------------------
+
+  server.registerTool(
+    'reviews.getBudget',
+    {
+      description: CONTRACT_MCP_TOOL_DESCRIPTIONS['reviews.getBudget'],
+      inputSchema: z.object({ day: z.string().optional() }),
+    },
+    async ({ day }) => {
+      if (!requireScopes(principal, ['runs:read'])) return forbidden(['runs:read']);
+      if (day !== undefined && !reviewDaySchema.safeParse(day).success) {
+        return toolError('invalid_request');
+      }
+      return toolResult(await store.getReviewBudget(day));
+    },
+  );
+
+  server.registerTool(
+    'reviews.listSessions',
+    {
+      description: CONTRACT_MCP_TOOL_DESCRIPTIONS['reviews.listSessions'],
+      inputSchema: z.object({
+        pendingRelease: z.boolean().optional(),
+        active: z.boolean().optional(),
+        missionId: z.number().int().positive().optional(),
+        state: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional(),
+      }),
+    },
+    async (options) => {
+      if (!requireScopes(principal, ['runs:read'])) return forbidden(['runs:read']);
+      let state: string | undefined;
+      if (options.state !== undefined) {
+        const parsedState = reviewAttemptStateSchema.safeParse(options.state);
+        if (!parsedState.success) return toolError('invalid_request');
+        state = parsedState.data;
+      }
+      return toolResult(await store.listReviewSessions({ ...options, state }));
+    },
+  );
+
+  server.registerTool(
+    'missions.reviewSession',
+    {
+      description: CONTRACT_MCP_TOOL_DESCRIPTIONS['missions.reviewSession'],
+      inputSchema: z.object({
+        missionId: z.number().int().positive(),
+        session: z.string().min(1),
+        state: z.enum(['SESSION_RECORDED', 'PROMPT_SENT']),
+        promptSha256: z.string().regex(/^[0-9a-f]{64}$/),
+      }),
+    },
+    async ({ missionId, ...body }) => {
+      if (!requireScopes(principal, ['runs:write'])) {
+        return forbidden(['runs:write']);
+      }
+      const parsed = reviewSessionBodySchema.safeParse(body);
+      if (!parsed.success) return toolError('invalid_request');
+      try {
+        return toolResult({
+          reviewSession: await store.recordReviewSession(missionId, parsed.data, principal.clientId),
+        });
+      } catch (error) {
+        if (isReviewError(error)) return reviewFailure(error);
+        throw error;
+      }
+    },
+  );
+
+  server.registerTool(
+    'missions.reviewOutcome',
+    {
+      description: CONTRACT_MCP_TOOL_DESCRIPTIONS['missions.reviewOutcome'],
+      inputSchema: z.object({
+        claimId: z.number().int().positive(),
+        outcome: z.enum(['tech_error', 'timeout', 'superseded']),
+        code: z.string().min(1),
+        detail: z.string().optional(),
+        budget: reviewOutcomeBodySchema.shape.budget,
+      }),
+    },
+    async ({ claimId, ...body }) => {
+      if (!requireScopes(principal, ['runs:write'])) {
+        return forbidden(['runs:write']);
+      }
+      const parsed = reviewOutcomeBodySchema.safeParse(body);
+      if (!parsed.success) return toolError('invalid_request');
+      try {
+        return toolResult({
+          reviewSession: await store.recordReviewOutcome(claimId, parsed.data, principal.clientId),
+        });
+      } catch (error) {
+        if (isReviewError(error)) return reviewFailure(error);
+        throw error;
+      }
+    },
+  );
+
+  server.registerTool(
+    'missions.reviewReport',
+    {
+      description: CONTRACT_MCP_TOOL_DESCRIPTIONS['missions.reviewReport'],
+      inputSchema: z.object({
+        missionId: z.number().int().positive(),
+        ...reviewReportBodySchema.shape,
+      }),
+    },
+    async ({ missionId, ...body }) => {
+      if (!requireScopes(principal, ['summaries:write'])) {
+        return forbidden(['summaries:write']);
+      }
+      const parsed = reviewReportBodySchema.safeParse(body);
+      if (!parsed.success) return toolError('invalid_request');
+      try {
+        return toolResult(
+          await store.recordReviewReport(
+            missionId,
+            parsed.data as unknown as ReviewReportBody,
+            principal.clientId,
+          ),
+        );
+      } catch (error) {
+        if (isReviewError(error)) return reviewFailure(error);
+        throw error;
+      }
+    },
+  );
+
+  server.registerTool(
+    'reviews.get',
+    {
+      description: CONTRACT_MCP_TOOL_DESCRIPTIONS['reviews.get'],
+      inputSchema: z.object({ reportId: z.number().int().positive() }),
+    },
+    async ({ reportId }) => {
+      if (!requireScopes(principal, ['summaries:read'])) {
+        return forbidden(['summaries:read']);
+      }
+      const result = await store.getReviewReport(reportId);
+      return result ? toolResult(result) : toolError('not_found', { reportId });
     },
   );
 
