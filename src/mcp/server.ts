@@ -28,8 +28,10 @@ import {
   type ReviewError,
 } from '../db/review-store.js';
 import {
+  reviewAttemptStateSchema,
   reviewBudgetConfig,
   reviewBudgetReservationSchema,
+  reviewDaySchema,
   reviewOutcomeBodySchema,
   reviewReportBodySchema,
   reviewSessionBodySchema,
@@ -985,12 +987,15 @@ export function buildMcpServer(
     'reviews.getBudget',
     {
       description: CONTRACT_MCP_TOOL_DESCRIPTIONS['reviews.getBudget'],
-      inputSchema: z.object({ day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }),
+      inputSchema: z.object({ day: z.string().optional() }),
     },
-    async ({ day }) =>
-      requireScopes(principal, ['runs:read'])
-        ? toolResult(await store.getReviewBudget(day))
-        : forbidden(['runs:read']),
+    async ({ day }) => {
+      if (!requireScopes(principal, ['runs:read'])) return forbidden(['runs:read']);
+      if (day !== undefined && !reviewDaySchema.safeParse(day).success) {
+        return toolError('invalid_request');
+      }
+      return toolResult(await store.getReviewBudget(day));
+    },
   );
 
   server.registerTool(
@@ -1006,10 +1011,16 @@ export function buildMcpServer(
         offset: z.number().int().min(0).optional(),
       }),
     },
-    async (options) =>
-      requireScopes(principal, ['runs:read'])
-        ? toolResult(await store.listReviewSessions(options))
-        : forbidden(['runs:read']),
+    async (options) => {
+      if (!requireScopes(principal, ['runs:read'])) return forbidden(['runs:read']);
+      let state: string | undefined;
+      if (options.state !== undefined) {
+        const parsedState = reviewAttemptStateSchema.safeParse(options.state);
+        if (!parsedState.success) return toolError('invalid_request');
+        state = parsedState.data;
+      }
+      return toolResult(await store.listReviewSessions({ ...options, state }));
+    },
   );
 
   server.registerTool(
