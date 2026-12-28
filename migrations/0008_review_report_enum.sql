@@ -1,0 +1,1 @@
+-- Contrat v3.5 : valeurs d'enum ajoutées en fin (append-only, jamais réutilisée)
