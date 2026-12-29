@@ -38,7 +38,8 @@ feature/*  →  dev  →  staging  →  main
 
 - Never commit or push straight to `main`.
 - Feature PRs target **`dev`**.
-- Promote `dev` → `staging` → `main` only after verification at each step (and explicit operator OK for prod).
+- Promotion path: `dev` → `staging`, then **`staging` → `main` only**. Never open or merge a `dev` → `main` PR (shortcut forbidden; the `branch-promotion` CI check rejects any PR to `main` whose head is not `staging`).
+- Merge a promotion only after verification at each step (and explicit operator OK for prod).
 - Conventional commits (`feat:`, `fix:`, `docs:`, …). English only in repo artifacts.
 - Do not use `--no-verify` / `--force` on protected branches without explicit human agreement.
 

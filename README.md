@@ -206,7 +206,8 @@ feature/*  →  dev  →  staging  →  main
 ```
 
 - Feature PRs target **`dev`**; never commit or push straight to `main`.
-- Promote `dev` → `staging` → `main` only after verification at each step.
+- Promotion path: `dev` → `staging`, then **`staging` → `main` only**. Never open or merge a `dev` → `main` PR (shortcut forbidden).
+- Merge a promotion only after verification at each step.
 - Conventional commits (`feat:`, `fix:`, `docs:`, …). English only in repo artifacts.
 - Before proposing a commit or PR:
 
