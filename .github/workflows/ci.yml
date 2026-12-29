@@ -7,6 +7,22 @@ on:
     branches: [dev, staging, main, "feature/**"]
 
 jobs:
+  branch-promotion:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce staging -> main promotion path
+        # Event metadata is untrusted input: pass it through env, never interpolate it in the shell.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$BASE_REF" = "main" ] && [ "$HEAD_REF" != "staging" ]; then
+            echo "::error::Promotion to main must come from staging (got '$HEAD_REF'). Promote dev -> staging first; dev -> main is forbidden."
+            exit 1
+          fi
+          echo "Promotion path OK"
+
   verify:
     runs-on: ubuntu-latest
     services:
